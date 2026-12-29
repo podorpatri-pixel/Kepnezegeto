@@ -71,37 +71,14 @@ async function api(path, body) {
   return body ? null : r.json();
 }
 
-// ---------- basE91: kb. 23% többlet (a base64 33%) ----------
-const A = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!#$%&()*+,./:;<=>?@[]^_`{|}~"';
-function enc(bytes) {
-  let b = 0, n = 0, out = [];
-  for (const x of bytes) {
-    b |= x << n; n += 8;
-    if (n > 13) {
-      let v = b & 8191;
-      if (v > 88) { b >>= 13; n -= 13; }
-      else { v = b & 16383; b >>= 14; n -= 14; }
-      out.push(A[v % 91] + A[v / 91 | 0]);
-    }
-  }
-  if (n) { out.push(A[b % 91]); if (n > 7 || b > 90) out.push(A[b / 91 | 0]); }
-  return out.join('');
+// ---------- fájlok a Supabase Storage-ban ----------
+const fileUrl = p => SUPABASE_URL + '/storage/v1/object/public/kepek/' + p;
+async function put(path, blob) {
+  const headers = { apikey: SUPABASE_KEY, 'Content-Type': blob.type, 'cache-control': 'max-age=31536000' };
+  if (SUPABASE_KEY.startsWith('eyJ')) headers.Authorization = 'Bearer ' + SUPABASE_KEY;
+  const r = await fetch(SUPABASE_URL + '/storage/v1/object/kepek/' + path, { method: 'POST', headers, body: blob });
+  if (!r.ok) throw new Error(await r.text());
 }
-function dec(s) {
-  let b = 0, n = 0, v = -1, out = [];
-  for (const ch of s) {
-    const c = A.indexOf(ch);
-    if (v < 0) { v = c; continue; }
-    v += c * 91;
-    b |= v << n;
-    n += (v & 8191) > 88 ? 13 : 14;
-    do { out.push(b & 255); b >>= 8; n -= 8; } while (n > 7);
-    v = -1;
-  }
-  if (v >= 0) out.push((b | v << n) & 255);
-  return new Uint8Array(out);
-}
-const url = (s, mime) => URL.createObjectURL(new Blob([dec(s)], { type: mime }));
 
 // ---------- tömörítés: a legkisebb formátum nyer ----------
 async function shrink(img, max, q) {
@@ -120,7 +97,7 @@ async function shrink(img, max, q) {
     list = [await make('image/jpeg')];
   }
   const blob = list.sort((a, b) => a.size - b.size)[0];
-  return { blob, w: c.width, h: c.height, text: enc(new Uint8Array(await blob.arrayBuffer())) };
+  return { blob, w: c.width, h: c.height };
 }
 
 // ---------- mappák és képek ----------
@@ -135,7 +112,6 @@ function el(tag, cls, text) {
 async function show() {
   const me = ++run;
   current = location.hash.slice(1) || null;
-  $('images').querySelectorAll('img').forEach(i => URL.revokeObjectURL(i.src));
   $('folders').replaceChildren(); $('images').replaceChildren();
   images = []; $('more').hidden = true; say('Betöltés…');
   try {
@@ -158,12 +134,12 @@ async function show() {
 
 async function load(me = run) {
   const where = current ? 'eq.' + encodeURIComponent(current) : 'is.null';
-  const rows = await api(`images?select=id,name,mime,bytes,width,height,thumb,thumb_mime&folder_id=${where}&order=created_at.desc,id&limit=48&offset=${images.length}`);
+  const rows = await api(`photos?select=id,name,bytes,width,height,path,thumb_path&folder_id=${where}&order=created_at.desc,id&limit=48&offset=${images.length}`);
   if (me !== run) return;
   for (const r of rows) {
     const i = images.push(r) - 1;
     const b = el('button', 'slide'), img = el('img');
-    img.src = url(r.thumb, r.thumb_mime); img.alt = r.name;
+    img.loading = 'lazy'; img.src = fileUrl(r.thumb_path); img.alt = r.name;
     b.append(img, el('span', '', r.name));
     b.onclick = () => open(i);
     $('images').append(b);
@@ -172,21 +148,15 @@ async function load(me = run) {
   say(images.length || $('folders').children.length ? '' : 'Ez a mappa üres. Tölts fel egy képet!');
 }
 
-async function open(i) {
+function open(i) {
   index = i;
   const r = images[i];
-  URL.revokeObjectURL($('big').src); $('big').removeAttribute('src');
-  $('dl').removeAttribute('href');
-  $('info').textContent = 'Betöltés…';
+  $('big').removeAttribute('src');
+  $('big').src = fileUrl(r.path); $('big').alt = r.name;
+  const ext = r.path.split('.').pop();
+  $('dl').href = fileUrl(r.path) + '?download=' + encodeURIComponent(r.name.replace(/\.[^.]*$/, '') + '.' + ext);
+  $('info').textContent = `${r.name}, ${r.width}×${r.height}, ${Math.round(r.bytes / 1024)} KB`;
   if (!$('box').open) $('box').showModal();
-  try {
-    const [d] = await api('images?select=data&id=eq.' + r.id);
-    if (index !== i || images[i] !== r) return;
-    $('big').src = $('dl').href = url(d.data, r.mime);
-    $('big').alt = r.name;
-    $('dl').download = r.name.replace(/\.[^.]*$/, '') + '.' + r.mime.split('/')[1];
-    $('info').textContent = `${r.name}, ${r.width}×${r.height}, ${Math.round(r.bytes / 1024)} KB`;
-  } catch (e) { $('info').textContent = 'Nem sikerült megnyitni: ' + e.message; }
 }
 const step = d => open((index + d + images.length) % images.length);
 
@@ -212,9 +182,14 @@ $('file').onchange = async e => {
       const full = await shrink(img, +$('size').value, +$('q').value);
       const th = await shrink(img, 320, 0.6);
       img.close();
-      await api('images', {
-        folder_id: target, name: f.name.slice(0, 200), mime: full.blob.type, bytes: full.blob.size,
-        width: full.w, height: full.h, data: full.text, thumb: th.text, thumb_mime: th.blob.type
+      const id = crypto.randomUUID();
+      const path = id + '.' + full.blob.type.split('/')[1];
+      const thumb_path = id + '-kicsi.' + th.blob.type.split('/')[1];
+      await put(path, full.blob);
+      await put(thumb_path, th.blob);
+      await api('photos', {
+        folder_id: target, name: f.name.slice(0, 200), path, thumb_path,
+        bytes: full.blob.size, width: full.w, height: full.h
       });
     } catch (err) { fail.push(f.name + ' (' + err.message + ')'); }
   }
