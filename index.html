@@ -39,6 +39,7 @@ dialog img{display:block;max-width:100%;max-height:75vh;margin:auto}
   <select id="q" aria-label="Minőség"><option value="0.55">Takarékos</option><option value="0.72" selected>Kiegyensúlyozott</option><option value="0.88">Szép minőség</option></select>
   <input type="file" id="file" accept="image/*" multiple hidden>
 </div>
+<div id="space"></div>
 <div id="msg" role="status"></div>
 <div class="grid" id="folders"></div>
 <div class="grid" id="images"></div>
@@ -48,7 +49,7 @@ dialog img{display:block;max-width:100%;max-height:75vh;margin:auto}
   <img id="big" alt="">
   <div class="bar">
     <button id="prev">Előző</button><button id="next">Következő</button>
-    <a class="btn" id="dl">Letöltés</a><button id="close">Bezárás</button>
+    <a class="btn" id="dl">Letöltés</a><button id="del">Törlés</button><button id="close">Bezárás</button>
   </div>
   <div id="info"></div>
 </dialog>
@@ -78,6 +79,39 @@ async function put(path, blob) {
   if (SUPABASE_KEY.startsWith('eyJ')) headers.Authorization = 'Bearer ' + SUPABASE_KEY;
   const r = await fetch(SUPABASE_URL + '/storage/v1/object/kepek/' + path, { method: 'POST', headers, body: blob });
   if (!r.ok) throw new Error(await r.text());
+}
+
+// ---------- törlés és tárhely ----------
+const QUOTA = 1e9; // ingyenes keret: 1 GB
+async function call(method, path, body) {
+  const r = await fetch(SUPABASE_URL + path, {
+    method, headers: { apikey: SUPABASE_KEY, 'Content-Type': 'application/json' },
+    body: body && JSON.stringify(body)
+  });
+  if (!r.ok) throw new Error(await r.text());
+  const t = await r.text();
+  return t ? JSON.parse(t) : null;
+}
+async function space() {
+  try {
+    const used = Number(await call('POST', '/rest/v1/rpc/storage_used', {}));
+    const mb = x => (x / 1e6).toFixed(1) + ' MB';
+    $('space').textContent = `Szabad tárhely: ${mb(Math.max(0, QUOTA - used))} (foglalt: ${mb(used)})`;
+  } catch { $('space').textContent = 'A tárhely nem kérdezhető le. Lefuttattad az új SQL-t?'; }
+}
+async function remove() {
+  const r = images[index];
+  if (!r || !confirm('Végleg törlöd ezt a képet? ' + r.name)) return;
+  $('del').disabled = true;
+  try {
+    const gone = await call('DELETE', '/storage/v1/object/kepek', { prefixes: [r.path, r.thumb_path] });
+    if (!gone.length) throw new Error('a fájl nem törölhető, futtasd le az új SQL-t');
+    await call('DELETE', '/rest/v1/photos?id=eq.' + r.id);
+    $('box').close();
+    await show();
+    space();
+  } catch (e) { $('info').textContent = 'Nem sikerült törölni: ' + e.message; }
+  $('del').disabled = false;
 }
 
 // ---------- tömörítés: a legkisebb formátum nyer ----------
@@ -160,6 +194,7 @@ function open(i) {
 }
 const step = d => open((index + d + images.length) % images.length);
 
+$('del').onclick = remove;
 $('prev').onclick = () => step(-1);
 $('next').onclick = () => step(1);
 $('close').onclick = () => $('box').close();
@@ -195,10 +230,12 @@ $('file').onchange = async e => {
   }
   e.target.value = ''; $('up').disabled = false;
   await show();
+  space();
   if (fail.length) say('Nem sikerült: ' + fail.join('; '));
 };
 addEventListener('hashchange', () => { $('box').close(); show(); });
 show();
+space();
 </script>
 </body>
 </html>
