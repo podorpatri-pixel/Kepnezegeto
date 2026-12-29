@@ -1,0 +1,229 @@
+<!doctype html>
+<html lang="hu">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Képtár</title>
+<link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,400;12..96,700&display=swap" rel="stylesheet">
+<style>
+:root{--bg:#e8edee;--card:#fff;--ink:#14282e;--mute:#587077;--acc:#00706b;--line:#c3d0d3;color-scheme:light}
+@media(prefers-color-scheme:dark){:root{--bg:#10191c;--card:#1b282c;--ink:#e6eff0;--mute:#93aaaf;--acc:#4cc4b8;--line:#33464c;color-scheme:dark}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.45 'Bricolage Grotesque',system-ui,sans-serif}
+main{max-width:1000px;margin:auto;padding:16px}
+h1{margin:8px 0;font-size:2rem}
+nav a{color:var(--acc)}
+.bar{display:flex;flex-wrap:wrap;gap:8px;margin:12px 0;align-items:center}
+button,select,.btn{font:inherit;padding:9px 14px;border:1px solid var(--line);border-radius:6px;background:var(--card);color:var(--ink);cursor:pointer;text-decoration:none}
+.main{background:var(--acc);border-color:var(--acc);color:var(--bg);font-weight:700}
+:focus-visible{outline:3px solid var(--acc);outline-offset:2px}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(140px,1fr));gap:12px;margin:12px 0}
+.folder{text-align:left;font-weight:700;border-top:5px solid var(--acc);overflow-wrap:anywhere}
+.slide{padding:8px 8px 4px;border-radius:3px}
+.slide img{width:100%;aspect-ratio:1;object-fit:contain;display:block}
+.slide span{display:block;font-size:.8rem;color:var(--mute);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#msg{color:var(--mute);min-height:1.5em}
+dialog{border:0;padding:12px;background:var(--card);color:var(--ink);max-width:96vw;max-height:96vh;border-radius:8px}
+dialog::backdrop{background:#000d}
+dialog img{display:block;max-width:100%;max-height:75vh;margin:auto}
+</style>
+</head>
+<body>
+<main>
+<h1>Képtár</h1>
+<nav id="path"></nav>
+<div class="bar">
+  <button class="main" id="up">Képek feltöltése</button>
+  <button id="mk">Új mappa</button>
+  <select id="size" aria-label="Méret"><option value="1280">Kicsi (1280 px)</option><option value="1920" selected>Közepes (1920 px)</option><option value="3000">Nagy (3000 px)</option></select>
+  <select id="q" aria-label="Minőség"><option value="0.55">Takarékos</option><option value="0.72" selected>Kiegyensúlyozott</option><option value="0.88">Szép minőség</option></select>
+  <input type="file" id="file" accept="image/*" multiple hidden>
+</div>
+<div id="msg" role="status"></div>
+<div class="grid" id="folders"></div>
+<div class="grid" id="images"></div>
+<button id="more" hidden>További képek</button>
+</main>
+<dialog id="box">
+  <img id="big" alt="">
+  <div class="bar">
+    <button id="prev">Előző</button><button id="next">Következő</button>
+    <a class="btn" id="dl">Letöltés</a><button id="close">Bezárás</button>
+  </div>
+  <div id="info"></div>
+</dialog>
+<script>
+// ====== IDE ÍRD A SAJÁT ADATAIDAT ======
+const SUPABASE_URL = 'https://PROJEKTED.supabase.co';
+const SUPABASE_KEY = 'IDE_A_PUBLISHABLE_VAGY_ANON_KULCS';
+// =======================================
+
+const $ = id => document.getElementById(id);
+const say = t => $('msg').textContent = t;
+
+async function api(path, body) {
+  const r = await fetch(SUPABASE_URL + '/rest/v1/' + path, {
+    method: body ? 'POST' : 'GET',
+    headers: { apikey: SUPABASE_KEY, 'Content-Type': 'application/json', Prefer: 'return=minimal' },
+    body: body && JSON.stringify(body)
+  });
+  if (!r.ok) throw new Error((await r.text()) || r.status);
+  return body ? null : r.json();
+}
+
+// ---------- basE91: kb. 23% többlet (a base64 33%) ----------
+const A = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!#$%&()*+,./:;<=>?@[]^_`{|}~"';
+function enc(bytes) {
+  let b = 0, n = 0, out = [];
+  for (const x of bytes) {
+    b |= x << n; n += 8;
+    if (n > 13) {
+      let v = b & 8191;
+      if (v > 88) { b >>= 13; n -= 13; }
+      else { v = b & 16383; b >>= 14; n -= 14; }
+      out.push(A[v % 91] + A[v / 91 | 0]);
+    }
+  }
+  if (n) { out.push(A[b % 91]); if (n > 7 || b > 90) out.push(A[b / 91 | 0]); }
+  return out.join('');
+}
+function dec(s) {
+  let b = 0, n = 0, v = -1, out = [];
+  for (const ch of s) {
+    const c = A.indexOf(ch);
+    if (v < 0) { v = c; continue; }
+    v += c * 91;
+    b |= v << n;
+    n += (v & 8191) > 88 ? 13 : 14;
+    do { out.push(b & 255); b >>= 8; n -= 8; } while (n > 7);
+    v = -1;
+  }
+  if (v >= 0) out.push((b | v << n) & 255);
+  return new Uint8Array(out);
+}
+const url = (s, mime) => URL.createObjectURL(new Blob([dec(s)], { type: mime }));
+
+// ---------- tömörítés: a legkisebb formátum nyer ----------
+async function shrink(img, max, q) {
+  const k = Math.min(1, max / Math.max(img.width, img.height));
+  const c = document.createElement('canvas');
+  c.width = Math.max(1, Math.round(img.width * k));
+  c.height = Math.max(1, Math.round(img.height * k));
+  const g = c.getContext('2d');
+  g.imageSmoothingQuality = 'high';
+  g.drawImage(img, 0, 0, c.width, c.height);
+  const make = type => new Promise(res => c.toBlob(b => res(b && b.type === type ? b : null), type, q));
+  let list = [await make('image/avif'), await make('image/webp')].filter(Boolean);
+  if (!list.length) { // régi böngésző: JPEG, fehér háttérrel
+    g.globalCompositeOperation = 'destination-over';
+    g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height);
+    list = [await make('image/jpeg')];
+  }
+  const blob = list.sort((a, b) => a.size - b.size)[0];
+  return { blob, w: c.width, h: c.height, text: enc(new Uint8Array(await blob.arrayBuffer())) };
+}
+
+// ---------- mappák és képek ----------
+let folders = [], images = [], current = null, index = 0, run = 0;
+
+function el(tag, cls, text) {
+  const e = document.createElement(tag);
+  e.className = cls || ''; if (text) e.textContent = text;
+  return e;
+}
+
+async function show() {
+  const me = ++run;
+  current = location.hash.slice(1) || null;
+  $('images').querySelectorAll('img').forEach(i => URL.revokeObjectURL(i.src));
+  $('folders').replaceChildren(); $('images').replaceChildren();
+  images = []; $('more').hidden = true; say('Betöltés…');
+  try {
+    const list = await api('folders?select=id,parent_id,name&order=name');
+    if (me !== run) return;
+    folders = list;
+    const trail = [];
+    for (let f = folders.find(x => x.id === current); f; f = folders.find(x => x.id === f.parent_id)) trail.unshift(f);
+    const home = el('a', '', 'Főmappa'); home.href = '#';
+    $('path').replaceChildren(home);
+    trail.forEach(f => { const a = el('a', '', f.name); a.href = '#' + f.id; $('path').append(' / ', a); });
+    for (const f of folders.filter(x => x.parent_id === current)) {
+      const b = el('button', 'folder', f.name);
+      b.onclick = () => location.hash = f.id;
+      $('folders').append(b);
+    }
+    await load(me);
+  } catch (e) { say('Nem sikerült betölteni: ' + e.message); }
+}
+
+async function load(me = run) {
+  const where = current ? 'eq.' + encodeURIComponent(current) : 'is.null';
+  const rows = await api(`images?select=id,name,mime,bytes,width,height,thumb,thumb_mime&folder_id=${where}&order=created_at.desc,id&limit=48&offset=${images.length}`);
+  if (me !== run) return;
+  for (const r of rows) {
+    const i = images.push(r) - 1;
+    const b = el('button', 'slide'), img = el('img');
+    img.src = url(r.thumb, r.thumb_mime); img.alt = r.name;
+    b.append(img, el('span', '', r.name));
+    b.onclick = () => open(i);
+    $('images').append(b);
+  }
+  $('more').hidden = rows.length < 48;
+  say(images.length || $('folders').children.length ? '' : 'Ez a mappa üres. Tölts fel egy képet!');
+}
+
+async function open(i) {
+  index = i;
+  const r = images[i];
+  URL.revokeObjectURL($('big').src); $('big').removeAttribute('src');
+  $('dl').removeAttribute('href');
+  $('info').textContent = 'Betöltés…';
+  if (!$('box').open) $('box').showModal();
+  try {
+    const [d] = await api('images?select=data&id=eq.' + r.id);
+    if (index !== i || images[i] !== r) return;
+    $('big').src = $('dl').href = url(d.data, r.mime);
+    $('big').alt = r.name;
+    $('dl').download = r.name.replace(/\.[^.]*$/, '') + '.' + r.mime.split('/')[1];
+    $('info').textContent = `${r.name}, ${r.width}×${r.height}, ${Math.round(r.bytes / 1024)} KB`;
+  } catch (e) { $('info').textContent = 'Nem sikerült megnyitni: ' + e.message; }
+}
+const step = d => open((index + d + images.length) % images.length);
+
+$('prev').onclick = () => step(-1);
+$('next').onclick = () => step(1);
+$('close').onclick = () => $('box').close();
+$('box').onkeydown = e => { if (e.key === 'ArrowLeft') step(-1); if (e.key === 'ArrowRight') step(1); };
+$('more').onclick = () => load().catch(e => say(e.message));
+$('up').onclick = () => $('file').click();
+$('mk').onclick = async () => {
+  const name = prompt('A mappa neve:')?.trim();
+  if (!name) return;
+  try { await api('folders', { name: name.slice(0, 80), parent_id: current }); show(); }
+  catch (e) { say('A mappa nem jött létre: ' + e.message); }
+};
+$('file').onchange = async e => {
+  const files = [...e.target.files], target = current, fail = [];
+  $('up').disabled = true;
+  for (const [n, f] of files.entries()) {
+    say(`Feltöltés: ${n + 1}/${files.length}…`);
+    try {
+      const img = await createImageBitmap(f, { imageOrientation: 'from-image' });
+      const full = await shrink(img, +$('size').value, +$('q').value);
+      const th = await shrink(img, 320, 0.6);
+      img.close();
+      await api('images', {
+        folder_id: target, name: f.name.slice(0, 200), mime: full.blob.type, bytes: full.blob.size,
+        width: full.w, height: full.h, data: full.text, thumb: th.text, thumb_mime: th.blob.type
+      });
+    } catch (err) { fail.push(f.name + ' (' + err.message + ')'); }
+  }
+  e.target.value = ''; $('up').disabled = false;
+  await show();
+  if (fail.length) say('Nem sikerült: ' + fail.join('; '));
+};
+addEventListener('hashchange', () => { $('box').close(); show(); });
+show();
+</script>
+</body>
+</html>
